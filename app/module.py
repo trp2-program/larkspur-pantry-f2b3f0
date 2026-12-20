@@ -1,4 +1,3 @@
-import re
 from datetime import timedelta
 
 from runtime.contract import Action, Approval, Decision
@@ -9,7 +8,6 @@ from runtime.helpers import (
     first_found,
     moment,
     next_weekly,
-    usd,
     week_of,
 )
 from runtime.world import WorldError
@@ -138,8 +136,7 @@ def _to_person(ticket_id, why, rules):
     )
 
 
-def _delivery_date(created_at, day, tz):
-    m = moment(created_at, tz)
+def _delivery_date(m, day):
     target = {"tue": 1, "thu": 3, "sat": 5}[day]
     delta = (target - m.weekday()) % 7
     if delta == 0:
@@ -148,22 +145,22 @@ def _delivery_date(created_at, day, tz):
 
 
 def _change_timing(created_at, day, cutoffs, tz):
-    """Return (on_time: bool, delivery_local). R2, R8, R9."""
+    """(on_time, delivery_day_moment). R2, R8, R9."""
     if day not in DELIVERY_DAYS:
         return False, None
     m = moment(created_at, tz)
-    delivery = _delivery_date(created_at, day, tz)
-    hours_before = (delivery - m).total_seconds() / 3600.0
-    at_least_48 = hours_before >= 48
+    delivery = _delivery_date(m, day)
+    at_least_48 = (delivery - m).total_seconds() / 3600.0 >= 48
     slot = (cutoffs.get("cutoffs") or {}).get(day) or DEFAULT_CUTOFFS[day]
-    cutoff = next_weekly(slot, tz, m)
-    before_cutoff = m < cutoff
+    before_cutoff = m < next_weekly(slot, tz, m)
     return (at_least_48 and before_cutoff), delivery
 
 
-def _amount(reading, order):
-    lines = order.get("lines") or []
-    return asked_price(reading.items, lines, order_total=order.get("total"))
+def _sub_record(facts):
+    sub = facts.get("subscription")
+    if not sub:
+        return {}
+    return sub.get("subscription") or sub
 
 
 def _euros(cents):
@@ -213,31 +210,15 @@ def decide(event, facts, reading):
         or reading.claims.spoiled
     )
 
-    swap_intent = reading.intent == "swap_meal"
-    change_intent = reading.intent in (
-        "skip",
-        "pause",
-        "cancel",
-        "change_address",
-        "swap_meal",
-    )
-
-    # --- swap with allergen (R5, R6) ---
-    if swap_intent and _allergen_blocked(facts, reading):
-        msg = (
-            "Thanks for reaching out — we can't make that swap because the meal contains "
-            "an allergen listed on your account. "
-            f"({_rules('R5', 'R6')})\nThe Larkspur Pantry team"
-        )
-        return Decision(
-            actions=[*actions, _reply(ticket_id, msg), _status(ticket_id, "solved")],
-            summary="Swap refused: would introduce a declared allergen.",
-            clauses=["R5", "R6", "R15"],
+    if reading.intent == "swap_meal":
+        return _handle_swap(
+            actions, ticket, facts, reading, ticket_id, order_rec, order_id, office
         )
 
+    change_intent = reading.intent in ("skip", "pause", "cancel", "change_address")
     if change_intent and not refund_claim:
         return _handle_change(
-            actions, ticket, facts, reading, ticket_id, order_rec, order_id, customer_writer, office
+            actions, ticket, facts, reading, ticket_id, order_rec, order_id, office
         )
 
     # --- refunds / credits need the order and the items ---
@@ -255,7 +236,7 @@ def decide(event, facts, reading):
             clauses=["R3", "R15"],
         )
 
-    amount = _amount(reading, order_rec)
+    amount = asked_price(reading.items, order_rec.get("lines") or [], order_total=order_rec.get("total"))
     if amount is None or amount <= 0:
         msg = (
             "Thanks for flagging this — could you tell us which meal it was so we can help? "
@@ -267,7 +248,6 @@ def decide(event, facts, reading):
             clauses=["R3", "R15"],
         )
 
-    # --- spoilage without photo: ask, don't move money (R12) ---
     spoiled = reading.claims.spoiled_item or reading.claims.spoiled
     if spoiled and not reading.claims.has_photo:
         msg = (
@@ -280,7 +260,6 @@ def decide(event, facts, reading):
             clauses=["R12", "R15"],
         )
 
-    # --- 7-day window for refunds (R3) ---
     delivered = _delivered_ok(order_rec, ticket)
     refund_ok = refund_claim and delivered
     credit_ok = spoiled and reading.claims.has_photo
@@ -296,50 +275,90 @@ def decide(event, facts, reading):
             clauses=["R3", "R15"],
         )
 
-    use_credit = credit_ok and not refund_ok
-    if spoiled and reading.claims.has_photo and reading.intent == "store_credit":
-        use_credit = True
+    if credit_ok and (not refund_ok or reading.intent == "store_credit"):
+        return _money(
+            actions,
+            ticket_id,
+            order_id,
+            amount,
+            office,
+            use_credit=True,
+            summary="Store credit issued.",
+            clauses=["R12", "R13"],
+        )
+    return _money(
+        actions,
+        ticket_id,
+        order_id,
+        amount,
+        office,
+        use_credit=False,
+        summary="Refund issued.",
+        clauses=["R3", "R13"],
+    )
 
+
+def _money(actions, ticket_id, order_id, amount, office, use_credit, summary, clauses):
+    if not order_id or amount <= 0:
+        return _to_person(ticket_id, "No order id or amount to pay with.", ["R3"])
     base = _euros(amount)
-    rules = ["R12"] if use_credit else ["R3"]
     tool = "payments_issue_credit" if use_credit else "payments_refund"
     reason = (
-        "Spoiled item with photo (R12)"
-        if use_credit
-        else "Missing/damaged item within 7-day window (R3)"
+        "Spoiled item with photo (R12)" if use_credit else "Missing/damaged item within 7-day window (R3)"
     )
     pay = Action(
         tool=tool,
         args={"order_id": order_id, "amount": amount, "reason": reason},
-        key=[tool.replace("payments_", ""), order_id, ticket_id],
+        key=[tool.split("_", 1)[1], order_id, ticket_id],
     )
     if use_credit:
         reply_text = (
             f"So sorry about that — we've added {base} store credit for the meal. "
-            f"({_rules('R12')})\nThe Larkspur Pantry team"
+            f"({_rules('R12', 'R13')})\nThe Larkspur Pantry team"
         )
     else:
         reply_text = (
             f"So sorry — we've refunded {base} to your card. "
-            f"({_rules('R3')})\nThe Larkspur Pantry team"
+            f"({_rules('R3', 'R13')})\nThe Larkspur Pantry team"
         )
     then = [pay, _reply(ticket_id, reply_text), _status(ticket_id, "solved")]
 
-    approvals = _approvals(office, amount)
-    if approvals:
-        requests = [
+    requests = []
+    if office:
+        requests.append(
             Action(
                 tool="teamchat_request_approval",
                 args={
-                    "channel": channel,
+                    "channel": "office-orders",
                     "subject": ticket_id,
                     "amount": amount,
-                    "reason": reason_text,
+                    "reason": f"Office Accounts manager approval needed for {base} (R14)",
                 },
-                key=["approval", channel, ticket_id],
+                key=["approval", "office-orders", ticket_id],
             )
-            for channel, reason_text in approvals
-        ]
+        )
+    if amount >= APPROVAL_LIMIT:
+        requests.append(
+            Action(
+                tool="teamchat_request_approval",
+                args={
+                    "channel": "accounts",
+                    "subject": ticket_id,
+                    "amount": amount,
+                    "reason": f"Accounts lead approval needed for {base} (R11)",
+                },
+                key=["approval", "accounts", ticket_id],
+            )
+        )
+
+    all_clauses = list(clauses)
+    if office:
+        all_clauses.append("R14")
+    if amount >= APPROVAL_LIMIT:
+        all_clauses.append("R11")
+    all_clauses.append("R15")
+
+    if requests:
         approval = Approval(
             request=requests[0],
             then=[*requests[1:], *then],
@@ -351,69 +370,142 @@ def decide(event, facts, reading):
                 _status(ticket_id, "pending"),
             ],
         )
-        clauses = rules + (["R11"] if amount >= APPROVAL_LIMIT else []) + (["R14"] if office else [])
         return Decision(
             actions=actions,
             approval=approval,
             summary=f"Waiting on approval for {base}.",
-            clauses=[*clauses, "R15"],
+            clauses=all_clauses,
         )
-    return Decision(actions=[*actions, *then], summary=f"Paid {base}.", clauses=[*rules, "R15"])
+    return Decision(actions=[*actions, *then], summary=summary, clauses=all_clauses)
 
 
-def _allergen_blocked(facts, reading):
-    """The swap is refused when the reading says so, or when the subscription declares allergens (R1, R5)."""
-    if reading.claims.allergen_conflict:
-        return True
-    sub = facts.get("subscription")
-    if not sub:
-        return False
-    allergens = (sub.get("subscription") or {}).get("allergens") or sub.get("allergens") or []
-    return bool(allergens)
+def _handle_swap(actions, ticket, facts, reading, ticket_id, order_rec, order_id, office):
+    """A swap the customer already asked for: refuse only when it would add a declared allergen (R5, R6)."""
+    sub = _sub_record(facts)
+    sub_id = facts.get("subscription_id")
+    meal = (reading.items or [None])[0]
+    allergens = sub.get("allergens") or []
+
+    conflict = bool(reading.claims.allergen_conflict) or bool(allergens)
+    if conflict:
+        msg = (
+            f"Thanks for reaching out — we can't swap in {meal or 'that meal'} because your "
+            "account lists an allergen it would contain. "
+            f"({_rules('R5', 'R6')})\nThe Larkspur Pantry team"
+        )
+        return Decision(
+            actions=[*actions, _reply(ticket_id, msg), _status(ticket_id, "solved")],
+            summary="Swap refused: would introduce a declared allergen.",
+            clauses=["R5", "R6", "R15"],
+        )
+
+    if not sub_id:
+        return _to_person(ticket_id, "Could not find the subscription to swap.", ["R5"])
+    if not meal:
+        msg = (
+            "Happy to swap a meal — please tell us which one you'd like instead. "
+            f"({_rules('R5')})\nThe Larkspur Pantry team"
+        )
+        return Decision(
+            actions=[*actions, _reply(ticket_id, msg), _status(ticket_id, "pending")],
+            summary="Asked which meal to swap in.",
+            clauses=["R5", "R15"],
+        )
+
+    on_time, _ = _swap_timing(ticket, facts, sub)
+    swap = Action(
+        tool="subscription_swap",
+        args={"subscription_id": sub_id, "meal": meal},
+        key=["swap", sub_id, meal],
+    )
+    if on_time:
+        reply_text = (
+            f"Thanks — we've swapped in {meal} for your upcoming box. "
+            f"({_rules('R1', 'R5')})\nThe Larkspur Pantry team"
+        )
+        summary = "Swap accepted."
+    else:
+        reply_text = (
+            f"Thanks — that's past the cut-off, so we've set the swap of {meal} for the "
+            "following week's box. "
+            f"({_rules('R2', 'R5', 'R8', 'R9')})\nThe Larkspur Pantry team"
+        )
+        summary = "Swap applied to following week (after cut-off)."
+
+    clauses = ["R1", "R5", "R15"] if on_time else ["R1", "R2", "R5", "R8", "R9", "R15"]
+    then = [swap, _reply(ticket_id, reply_text), _status(ticket_id, "solved")]
+
+    if office:
+        request = Action(
+            tool="teamchat_request_approval",
+            args={
+                "channel": "office-orders",
+                "subject": ticket_id,
+                "amount": 0,
+                "reason": "Office Accounts manager approval for the change (R14)",
+            },
+            key=["approval", "office-orders", ticket_id],
+        )
+        return Decision(
+            actions=actions,
+            approval=Approval(
+                request=request,
+                then=then,
+                if_rejected=[
+                    _reply(
+                        ticket_id,
+                        "A colleague will be in touch about this swap. (R14)\n"
+                        "The Larkspur Pantry team",
+                    ),
+                    _status(ticket_id, "pending"),
+                ],
+            ),
+            summary="Waiting on office approval for the swap.",
+            clauses=[*clauses, "R14"],
+        )
+    return Decision(actions=[*actions, *then], summary=summary, clauses=clauses)
+
+
+def _swap_timing(ticket, facts, sub):
+    cutoffs = facts.get("cutoffs") or {}
+    tz = cutoffs.get("tz") or "Europe/Dublin"
+    created_at = ticket.get("ticket", {}).get("created_at")
+    day = sub.get("delivery_day")
+    if not created_at or day not in DELIVERY_DAYS:
+        return True, None
+    return _change_timing(created_at, day, cutoffs, tz)
 
 
 def _delivered_ok(order_rec, ticket):
     delivered = order_rec.get("delivered_at")
     if not delivered:
         return False
+    created = ticket.get("ticket", {}).get("created_at") or delivered
     try:
-        created = ticket.get("ticket", {}).get("created_at") or delivered
         return days_between(delivered, created) <= 7
     except Exception:
         return False
 
 
-def _approvals(office, amount):
-    """Return a list of (channel, reason) in the order they must be resolved."""
-    chain = []
-    if office:
-        chain.append(("office-orders", "Office Accounts manager approval needed (R14)"))
-    if amount >= APPROVAL_LIMIT:
-        chain.append(("accounts", "Accounts lead approval needed (R11)"))
-    return chain
-
-
-def _handle_change(actions, ticket, facts, reading, ticket_id, order_rec, order_id, customer_writer, office):
+def _handle_change(actions, ticket, facts, reading, ticket_id, order_rec, order_id, office):
     cutoffs = facts.get("cutoffs") or {}
     tz = cutoffs.get("tz") or "Europe/Dublin"
-    sub = facts.get("subscription")
-    sub_rec = (sub.get("subscription") or {}) if sub else {}
+    sub = _sub_record(facts)
     sub_id = facts.get("subscription_id")
     created_at = ticket.get("ticket", {}).get("created_at")
-
-    day = sub_rec.get("delivery_day")
-    on_time, delivery = (False, None)
-    if created_at and day:
-        on_time, delivery = _change_timing(created_at, day, cutoffs, tz)
-
-    week = None
-    if delivery is not None:
-        week = week_of(delivery)
-        if not on_time:
-            week = week_of(delivery, later=1)
+    day = sub.get("delivery_day")
 
     if not sub_id:
         return _to_person(ticket_id, "Could not find the subscription.", ["R2"])
+
+    on_time, delivery = (True, None)
+    if created_at and day:
+        on_time, delivery = _change_timing(created_at, day, cutoffs, tz)
+
+    # R9: a change after the cut-off applies to the following week's delivery.
+    week = None
+    if delivery is not None:
+        week = week_of(delivery) if on_time else week_of(delivery, later=1)
 
     change_action = None
     if reading.intent == "skip":
@@ -455,23 +547,6 @@ def _handle_change(actions, ticket, facts, reading, ticket_id, order_rec, order_
             args={"order_id": order_id, "address": new_addr},
             key=["address", order_id, ticket_id],
         )
-    elif reading.intent == "swap_meal":
-        meal = (reading.items or [None])[0]
-        if not meal:
-            msg = (
-                "Happy to swap a meal — please tell us which one you'd like. "
-                f"({_rules('R5')})\nThe Larkspur Pantry team"
-            )
-            return Decision(
-                actions=[*actions, _reply(ticket_id, msg), _status(ticket_id, "pending")],
-                summary="Asked which meal.",
-                clauses=["R5", "R15"],
-            )
-        change_action = Action(
-            tool="subscription_swap",
-            args={"subscription_id": sub_id, "meal": meal},
-            key=["swap", sub_id, meal],
-        )
 
     if change_action is None:
         return _to_person(ticket_id, "Could not determine the change requested.", ["R2"])
@@ -479,13 +554,14 @@ def _handle_change(actions, ticket, facts, reading, ticket_id, order_rec, order_
     if on_time:
         reply_text = (
             "Thanks — we've made that change for the upcoming box. "
-            f"({_rules('R2', 'R8', 'R9')})\nThe Larkspur Pantry team"
+            f"({_rules('R2', 'R8')})\nThe Larkspur Pantry team"
         )
         summary = "Change accepted."
-        clauses = ["R2", "R8", "R9", "R15"]
+        clauses = ["R2", "R8", "R15"]
     else:
         reply_text = (
-            "Thanks — that's past this box's cut-off, so it will apply to the following week's delivery. "
+            "Thanks — that's past this box's cut-off, so it will apply to the following week's "
+            "delivery. "
             f"({_rules('R2', 'R8', 'R9')})\nThe Larkspur Pantry team"
         )
         summary = "Change applied to following week (after cut-off)."
@@ -500,7 +576,7 @@ def _handle_change(actions, ticket, facts, reading, ticket_id, order_rec, order_
                 "channel": "office-orders",
                 "subject": ticket_id,
                 "amount": 0,
-                "reason": "Office Accounts manager approval (R14)",
+                "reason": "Office Accounts manager approval for the change (R14)",
             },
             key=["approval", "office-orders", ticket_id],
         )
