@@ -157,21 +157,19 @@ def _sub_record(facts):
 
 
 def _delivery_date(m, day):
-    """The next delivery on `day` after moment m (R4)."""
+    """The next delivery on `day` at or after moment m (R4). Day 0 is today."""
     if day not in DAY_INDEX:
         return None
     delta = (DAY_INDEX[day] - m.weekday()) % 7
-    if delta == 0:
-        delta = 7
     return m + timedelta(days=delta)
 
 
 def _change_timing(created_at, day, cutoffs, tz):
-    """The moment of the delivery this change can first apply to, and whether it is on time.
+    """The delivery a change can act on, and whether it is inside the window.
 
-    Returns (target_delivery, on_time). The target delivery is the next delivery on the
-    subscription's day that is at least 48h after the request and whose cut-off has not
-    yet passed; if the cut-off has passed, the request applies to the following week (R9).
+    R2/R8/R9: a change reaches a delivery when the request is at least 48 hours before
+    it and before that day's cut-off. Otherwise the change applies to the delivery after
+    that one (R9). Returns (delivery_moment, on_time).
     """
     if day not in DELIVERY_DAYS or not created_at:
         return None, None
@@ -182,29 +180,21 @@ def _change_timing(created_at, day, cutoffs, tz):
     if delivery is None:
         return None, None
 
-    cutoff = next_weekly(slot, tz, m)
-    more_than_48 = (delivery - m).total_seconds() / 3600.0 >= 48
-    before_cutoff = m < cutoff
-
-    # The delivery this request can act on: the earliest one the cut-off and the 48h rule allow.
-    # If the cut-off for the *next* delivery has already passed, apply to the week after it (R9).
-    target = delivery
-    if not (before_cutoff and more_than_48):
-        target = _delivery_date(m + timedelta(days=1), day)
-        if target is None:
-            return None, False
-        while (target - m).total_seconds() / 3600.0 < 48 or m >= next_weekly(slot, tz, target - timedelta(days=1)):
-            nxt = _delivery_date(target + timedelta(days=1), day)
-            if nxt is None or nxt == target:
-                break
-            target = nxt
-        return target, False
-
-    return target, True
+    for _ in range(4):
+        cutoff = next_weekly(slot, tz, delivery - timedelta(days=7))
+        while cutoff <= m:
+            cutoff = next_weekly(slot, tz, cutoff + timedelta(days=1))
+        in_window = (delivery - m).total_seconds() >= 48 * 3600 and m < cutoff
+        if in_window or delivery == _delivery_date(m, day):
+            return delivery, in_window
+        nxt = _delivery_date(delivery + timedelta(days=1), day)
+        if nxt is None:
+            break
+        delivery = nxt
+    return delivery, False
 
 
-def _week_for(delivery, on_time):
-    """The week a skip or pause applies to: the target delivery's week."""
+def _week_for(delivery):
     if delivery is None:
         return None
     return week_of(delivery)
@@ -247,7 +237,7 @@ def decide(event, facts, reading):
     )
     change_intent = reading.intent in ("skip", "pause", "cancel", "change_address")
 
-    if reading.intent == "swap_meal":
+    if reading.intent == "swap_meal" and not refund_claim:
         return _handle_swap(
             actions, ticket, facts, reading, ticket_id, sub, sub_id, order_rec, order_id, office
         )
@@ -269,7 +259,7 @@ def decide(event, facts, reading):
         return _ask_item(actions, ticket_id, "Asked which meal: the price could not be worked out.")
 
     spoiled = reading.claims.spoiled_item or reading.claims.spoiled
-    if spoiled and not reading.claims.has_photo:
+    if spoiled and not reading.claims.has_photo and not refund_claim_for_missing(reading):
         msg = (
             "So sorry the meal wasn't right — please send a photo and we'll sort a store credit "
             f"for it. ({_rules('R12')})\nThe Larkspur Pantry team"
@@ -281,8 +271,14 @@ def decide(event, facts, reading):
         )
 
     within_window = _delivered_ok(order_rec, ticket)
-    refund_ok = refund_claim and within_window
-    credit_ok = bool(spoiled) and bool(reading.claims.has_photo)
+    item_fault = bool(
+        reading.claims.missing_item
+        or reading.claims.missing_parts
+        or reading.claims.defective
+        or reading.claims.wrong_item
+    )
+    refund_ok = (item_fault or (spoiled and reading.claims.has_photo)) and within_window
+    credit_ok = bool(spoiled) and bool(reading.claims.has_photo) and within_window
 
     if not refund_ok and not credit_ok:
         msg = (
@@ -296,7 +292,16 @@ def decide(event, facts, reading):
         )
 
     use_credit = credit_ok and (not refund_ok or reading.intent == "store_credit")
-    return _money(actions, ticket_id, order_id, amount, office, use_credit)
+    return _money(actions, ticket_id, order_id, amount, office, use_credit, facts)
+
+
+def refund_claim_for_missing(reading):
+    return bool(
+        reading.claims.missing_item
+        or reading.claims.missing_parts
+        or reading.claims.defective
+        or reading.claims.wrong_item
+    )
 
 
 def _ask_item(actions, ticket_id, summary):
@@ -311,9 +316,16 @@ def _ask_item(actions, ticket_id, summary):
     )
 
 
-def _money(actions, ticket_id, order_id, amount, office, use_credit):
+def _money(actions, ticket_id, order_id, amount, office, use_credit, facts):
+    payments = facts.get("payments") or {}
+    remaining = payments.get("remaining")
     if not order_id or amount <= 0:
         return _to_person(ticket_id, "No order id or amount to pay with.", ["R3"])
+    if isinstance(remaining, int) and amount > remaining:
+        amount = remaining
+    if amount <= 0:
+        return _to_person(ticket_id, "Nothing remains to pay on this order.", ["R3"])
+
     base = _euros(amount)
     tool = "payments_issue_credit" if use_credit else "payments_refund"
     reason = (
@@ -413,7 +425,6 @@ def _delivered_ok(order_rec, ticket):
 def _handle_swap(actions, ticket, facts, reading, ticket_id, sub, sub_id, order_rec, order_id, office):
     """R5, R6: never swap a meal that would add a declared allergen; otherwise carry the swap out."""
     meal = (reading.items or [None])[0]
-    allergens = [a for a in (sub.get("allergens") or []) if a]
     conflict = bool(reading.claims.allergen_conflict)
     if conflict:
         msg = (
@@ -499,7 +510,7 @@ def _handle_change(actions, ticket, facts, reading, ticket_id, sub, sub_id, orde
     cutoffs = facts.get("cutoffs") or {}
     delivery_day = sub.get("delivery_day") if sub else None
     delivery, on_time = _change_timing(created_at, delivery_day, cutoffs, tz)
-    week = _week_for(delivery, on_time)
+    week = _week_for(delivery)
 
     change_action = None
     if reading.intent == "skip":
