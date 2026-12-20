@@ -16,7 +16,7 @@ DELIVERY_DAYS = {"tue", "thu", "sat"}
 DAY_INDEX = {"tue": 1, "thu": 3, "sat": 5}
 APPROVAL_LIMIT = 30000
 DEFAULT_CUTOFFS = {"tue": "sun 18:00", "thu": "tue 18:00", "sat": "thu 18:00"}
-DAYS_AHEAD = 30
+REFUND_WINDOW_DAYS = 7
 
 
 def customer_text(event, read):
@@ -55,7 +55,6 @@ def fetch(event, reading, read):
     facts["order"] = order
     order_rec = (order or {}).get("order") or {}
 
-    subscription = None
     found = first_found(
         read,
         "orders_get_subscription",
@@ -65,15 +64,14 @@ def fetch(event, reading, read):
         order_rec.get("id"),
         order_id,
     )
-    if found is not None:
-        subscription = found
-    facts["subscription"] = subscription
-    facts["subscription_id"] = (subscription or {}).get("subscription_id")
+    facts["subscription"] = found
+    facts["subscription_id"] = (found or {}).get("subscription_id")
 
     payments = None
-    if order is not None:
+    pay_id = order_rec.get("id") or order_id
+    if pay_id:
         try:
-            payments = read("payments_get", order_id=order_rec.get("id") or order_id)
+            payments = read("payments_get", order_id=pay_id)
         except WorldError:
             payments = None
     facts["payments"] = payments
@@ -159,6 +157,7 @@ def _sub_record(facts):
 
 
 def _delivery_date(m, day):
+    """The next delivery on `day` after moment m (R4)."""
     if day not in DAY_INDEX:
         return None
     delta = (DAY_INDEX[day] - m.weekday()) % 7
@@ -168,22 +167,47 @@ def _delivery_date(m, day):
 
 
 def _change_timing(created_at, day, cutoffs, tz):
-    """(on_time, delivery_day_moment) for the relevant delivery day. R2, R8, R9."""
+    """The moment of the delivery this change can first apply to, and whether it is on time.
+
+    Returns (target_delivery, on_time). The target delivery is the next delivery on the
+    subscription's day that is at least 48h after the request and whose cut-off has not
+    yet passed; if the cut-off has passed, the request applies to the following week (R9).
+    """
     if day not in DELIVERY_DAYS or not created_at:
         return None, None
     m = moment(created_at, tz)
-    delivery = _delivery_date(m, day)
-    at_least_48 = (delivery - m).total_seconds() / 3600.0 >= 48
     slot = (cutoffs.get("cutoffs") or {}).get(day) or DEFAULT_CUTOFFS[day]
-    before_cutoff = m < next_weekly(slot, tz, m)
-    return (at_least_48 and before_cutoff), delivery
+
+    delivery = _delivery_date(m, day)
+    if delivery is None:
+        return None, None
+
+    cutoff = next_weekly(slot, tz, m)
+    more_than_48 = (delivery - m).total_seconds() / 3600.0 >= 48
+    before_cutoff = m < cutoff
+
+    # The delivery this request can act on: the earliest one the cut-off and the 48h rule allow.
+    # If the cut-off for the *next* delivery has already passed, apply to the week after it (R9).
+    target = delivery
+    if not (before_cutoff and more_than_48):
+        target = _delivery_date(m + timedelta(days=1), day)
+        if target is None:
+            return None, False
+        while (target - m).total_seconds() / 3600.0 < 48 or m >= next_weekly(slot, tz, target - timedelta(days=1)):
+            nxt = _delivery_date(target + timedelta(days=1), day)
+            if nxt is None or nxt == target:
+                break
+            target = nxt
+        return target, False
+
+    return target, True
 
 
 def _week_for(delivery, on_time):
-    """The week a skip or pause applies to: this delivery when on time, the next one after the cut-off (R9)."""
+    """The week a skip or pause applies to: the target delivery's week."""
     if delivery is None:
         return None
-    return week_of(delivery) if on_time else week_of(delivery, later=1)
+    return week_of(delivery)
 
 
 def decide(event, facts, reading):
@@ -232,7 +256,7 @@ def decide(event, facts, reading):
             actions, ticket, facts, reading, ticket_id, sub, sub_id, order_rec, order_id, office
         )
 
-    if order_rec is None or not order_rec.get("lines"):
+    if not order_rec or not order_rec.get("lines"):
         return _to_person(ticket_id, "Could not find the order and its lines.", ["R3"])
 
     if not reading.items:
@@ -315,7 +339,9 @@ def _money(actions, ticket_id, order_id, amount, office, use_credit):
     then = [pay, _reply(ticket_id, reply_text), _status(ticket_id, "solved")]
 
     requests = []
+    clauses = ["R13"]
     if office:
+        clauses.insert(0, "R14")
         requests.append(
             Action(
                 tool="teamchat_request_approval",
@@ -329,6 +355,7 @@ def _money(actions, ticket_id, order_id, amount, office, use_credit):
             )
         )
     if amount >= APPROVAL_LIMIT:
+        clauses.append("R11")
         requests.append(
             Action(
                 tool="teamchat_request_approval",
@@ -341,16 +368,10 @@ def _money(actions, ticket_id, order_id, amount, office, use_credit):
                 key=["approval", "accounts", ticket_id],
             )
         )
-
-    clauses = ["R13"]
-    if office:
-        clauses.insert(0, "R14")
     if use_credit:
         clauses.insert(0, "R12")
     else:
         clauses.insert(0, "R3")
-    if amount >= APPROVAL_LIMIT:
-        clauses.append("R11")
     clauses.append("R15")
 
     if requests:
@@ -384,17 +405,16 @@ def _delivered_ok(order_rec, ticket):
         return False
     created = (ticket.get("ticket") or {}).get("created_at") or delivered
     try:
-        return 0 <= days_between(delivered, created) <= 7
+        return 0 <= days_between(delivered, created) <= REFUND_WINDOW_DAYS
     except (ValueError, TypeError):
         return False
 
 
 def _handle_swap(actions, ticket, facts, reading, ticket_id, sub, sub_id, order_rec, order_id, office):
-    """R5, R6: never swap a meal that would add a declared allergen."""
+    """R5, R6: never swap a meal that would add a declared allergen; otherwise carry the swap out."""
     meal = (reading.items or [None])[0]
     allergens = [a for a in (sub.get("allergens") or []) if a]
-    # The claimed conflict, or a subscription that already lists an allergen, refuses the swap.
-    conflict = bool(reading.claims.allergen_conflict) or bool(allergens)
+    conflict = bool(reading.claims.allergen_conflict)
     if conflict:
         msg = (
             f"Thanks for reaching out — we can't swap in {meal or 'that meal'} because your "
@@ -416,31 +436,28 @@ def _handle_swap(actions, ticket, facts, reading, ticket_id, sub, sub_id, order_
     tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
     cutoffs = facts.get("cutoffs") or {}
     delivery_day = sub.get("delivery_day")
-    on_time, _ = _change_timing(created_at, delivery_day, cutoffs, tz)
-    if on_time is None:
-        on_time = True
+    _target, on_time = _change_timing(created_at, delivery_day, cutoffs, tz)
 
     swap = Action(
         tool="subscription_swap",
         args={"subscription_id": sub_id, "meal": meal},
         key=["swap", sub_id, meal],
     )
-    if on_time:
-        reply_text = (
-            f"Thanks — we've swapped in {meal} for your upcoming box. "
-            f"({_rules('R1', 'R5')})\nThe Larkspur Pantry team"
-        )
-        clauses = ["R1", "R2", "R5", "R15"]
-        summary = "Swap accepted."
-    else:
+    if on_time is False:
         reply_text = (
             f"Thanks — that's past the cut-off, so the swap of {meal} applies from the following "
             f"week's box. ({_rules('R2', 'R5', 'R8', 'R9')})\nThe Larkspur Pantry team"
         )
         clauses = ["R1", "R2", "R5", "R8", "R9", "R15"]
         summary = "Swap applied from the following week (after the cut-off)."
+    else:
+        reply_text = (
+            f"Thanks — we've swapped in {meal} for your upcoming box. "
+            f"({_rules('R1', 'R5')})\nThe Larkspur Pantry team"
+        )
+        clauses = ["R1", "R2", "R5", "R15"]
+        summary = "Swap accepted."
 
-    # A swap moves no money; an office change still needs the Office Accounts manager (R14).
     then = [swap, _reply(ticket_id, reply_text), _status(ticket_id, "solved")]
     if office:
         request = Action(
@@ -481,9 +498,8 @@ def _handle_change(actions, ticket, facts, reading, ticket_id, sub, sub_id, orde
     tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
     cutoffs = facts.get("cutoffs") or {}
     delivery_day = sub.get("delivery_day") if sub else None
-    on_time, delivery = _change_timing(created_at, delivery_day, cutoffs, tz)
-
-    week = _week_for(delivery, True if on_time else False)
+    delivery, on_time = _change_timing(created_at, delivery_day, cutoffs, tz)
+    week = _week_for(delivery, on_time)
 
     change_action = None
     if reading.intent == "skip":
@@ -540,24 +556,16 @@ def _handle_change(actions, ticket, facts, reading, ticket_id, sub, sub_id, orde
         )
         summary = "Change applied to the following week (after the cut-off)."
         clauses = ["R2", "R8", "R9", "R15"]
-    elif on_time:
+    else:
         reply_text = (
             "Thanks — we've made that change for your upcoming box. "
             f"({_rules('R2', 'R8')})\nThe Larkspur Pantry team"
         )
         summary = "Change accepted."
         clauses = ["R2", "R8", "R15"]
-    else:
-        reply_text = (
-            "Thanks — we've noted that change for your next box. "
-            f"({_rules('R2', 'R8')})\nThe Larkspur Pantry team"
-        )
-        summary = "Change accepted; the delivery day could not be worked out."
-        clauses = ["R2", "R8", "R15"]
 
     then = [change_action, _reply(ticket_id, reply_text), _status(ticket_id, "solved")]
 
-    # A change moves no money; an office change still needs the Office Accounts manager (R14).
     if office:
         request = Action(
             tool="teamchat_request_approval",
