@@ -224,4 +224,26 @@ success: []
 findings: []
 events:
 - schedule.packing_report
-reading: null
+reading:
+  intents:
+  - name: skip
+    when: customer requests to skip a box
+  - name: pause
+    when: customer requests to pause a subscription
+  - name: cancel
+    when: customer requests to cancel a subscription
+  - name: change_address
+    when: customer requests to change the delivery address
+  - name: swap_meal
+    when: customer requests to swap a meal in the upcoming box
+  claims:
+  - name: missing_item
+    when: customer reports an item was not included in the box
+  - name: spoiled_item
+    when: customer reports an item arrived spoiled
+  - name: allergen_conflict
+    when: requested swap or box would contain an allergen listed on the customer's account
+  - name: has_photo
+    when: the customer supplied a photo, not just a promise to send one
+  - name: spoiled
+    when: the customer reports spoiled food
